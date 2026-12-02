@@ -1,0 +1,6 @@
+{
+  "endpoint_name": "capstone-budget-classifier",
+  "threshold": 0.8,
+  "memory_mb": 2048,
+  "max_concurrency": 2
+}

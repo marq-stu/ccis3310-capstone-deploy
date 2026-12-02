@@ -1,0 +1,93 @@
+# CI/CD for the capstone classifier: every push to main is tested, packaged and deployed.
+#   test   -> run pytest against the real model (blocks the deploy if anything fails)
+#   deploy -> build the image, push it to ECR, roll the SageMaker endpoint to the new version
+# GitHub signs in to AWS with a scoped deploy user's access key, stored as encrypted GitHub
+# secrets. (OIDC was the first choice but IAM identity providers are blocked on this account type.)
+name: deploy-capstone-model
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:          # "Run workflow" button for a manual re-run
+
+permissions:
+  contents: read
+
+concurrency: deploy-capstone  # never two deployments at once
+
+env:
+  AWS_REGION: us-east-2
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"          # same Python as the container and Colab
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Sign in to AWS (deploy user access key)
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download the model artifact
+        run: |
+          aws s3 cp "${{ vars.MODEL_DATA }}" model.tar.gz
+          mkdir -p model && tar -xzf model.tar.gz -C model && ls -la model
+
+      - name: Run tests
+        env:
+          MODEL_DIR: ${{ github.workspace }}/model
+        run: pytest -v
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Sign in to AWS (deploy user access key)
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push the image to ECR (Docker v2 manifest for SageMaker)
+        id: image
+        run: |
+          REGISTRY="${{ vars.ECR_REGISTRY }}"
+          REPO_NAME="${{ vars.ECR_REPOSITORY }}"
+          IMAGE="$REGISTRY/$REPO_NAME:${{ github.sha }}"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+            --output "type=image,name=$IMAGE,oci-mediatypes=false,push=true" .
+          MEDIA=$(aws ecr batch-get-image --repository-name "$REPO_NAME" \
+            --image-ids imageTag=${{ github.sha }} \
+            --query 'images[0].imageManifestMediaType' --output text)
+          echo "Manifest media type: $MEDIA"
+          if [ "$MEDIA" != "application/vnd.docker.distribution.manifest.v2+json" ]; then
+            echo "SageMaker needs a Docker v2 manifest; stopping before deploy."
+            exit 1
+          fi
+          echo "uri=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy to the SageMaker endpoint
+        run: |
+          pip install boto3
+          python deploy/deploy.py \
+            --image-uri "${{ steps.image.outputs.uri }}" \
+            --model-data "${{ vars.MODEL_DATA }}" \
+            --role-arn "${{ vars.SAGEMAKER_ROLE_ARN }}" \
+            --version "${{ github.sha }}"

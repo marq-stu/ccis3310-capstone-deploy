@@ -1,0 +1,8 @@
+# Model files live in S3 (model.tar.gz), not in the repo.
+model/
+*.joblib
+*.tar.gz
+__pycache__/
+.pytest_cache/
+*.json.out
+out.json
